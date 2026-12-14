@@ -457,7 +457,7 @@ dirty tracking・reset・default値・client-side validation/precognitionは ada
 
 ### polling
 
-`poll(interval)` は interval 毎に `reload({poll:true,preserveErrors:true,async:true})` を実行し、`{start,stop,destroy}` を返す。default は `mode: 'overlap'`・background `'throttle'`・autoStart true。`cancel` mode では前回 request が in-flight なら cancel してから次を出す。`rest` mode では固定 interval timer ではなく、前回終了後に次の interval を schedule する。hidden tab で `throttle` の場合は 10 tick に 1 回だけ実行し、`pause` なら timer を止めて visible 復帰時に残り時間から再開する。`continue` は cadence を変えない。実装は visit lifecycle と cancel tokenを共有する。component unmount相当では `destroy` して registryから外す。
+`poll(interval)` は interval 毎に `reload({poll:true,preserveErrors:true,async:true})` を実行し、`{start,stop,destroy}` を返す。requestOptionsは object または呼ぶたびに objectを返す function。default は `mode: 'overlap'`・background `'throttle'`・autoStart true。`cancel` mode では前回 request が in-flight なら cancel してから次を出す。`rest` mode では固定 interval timer ではなく、前回終了後に次の interval を schedule する。hidden tab で `throttle` の場合は 10 tick に 1 回だけ実行し、`pause` なら timer を止めて visible 復帰時に残り時間から再開する。`continue` は cadence を変えない。実装は visit lifecycle と cancel tokenを共有する。component unmount相当では `destroy` して registryから外す。
 
 ### infinite scroll
 

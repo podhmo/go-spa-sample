@@ -134,6 +134,8 @@ type Engine struct {
 func (e *Engine) Middleware(next http.Handler) http.Handler
 func (e *Engine) Render(w http.ResponseWriter, r *http.Request, component string, props Props, opts ...RenderOption) error
 func (e *Engine) Location(w http.ResponseWriter, r *http.Request, url string)
+func Back(w http.ResponseWriter, r *http.Request, fallback ...string)
+func IsPrefetch(r *http.Request) bool
 func Share(r *http.Request, key string, value any)
 func EncryptHistory(r *http.Request, enabled ...bool)
 func PreserveBigIntegers(r *http.Request, enabled ...bool)
@@ -368,12 +370,12 @@ root HTMLの `<head>` には、解決済み head tagsと SSR response headのう
 
 ## 9. flash, errors, history flags
 
-session key は参照実装と同じ論理名を使う。
+session key のうち `inertia.flash_data`・`inertia.clear_history`・`inertia.preserve_fragment` は PHP/Go/Rust implementationに共通する。error bagだけは implementation依存で、Rust crateは `inertia.errors` を使い、PHP/Go adapterは framework固有の validation error sessionを使う。session keyは wire formatではないため、net/http実装では pending handoff保存に `inertia.errors` を使いつつ、`Engine.ErrorBags` で framework側の error bagと橋渡しすればよい。必要な論理 state は次の 4 つ。
 
-- `inertia.flash_data`
-- `inertia.errors`
-- `inertia.clear_history`
-- `inertia.preserve_fragment`
+- flash data
+- validation error bags
+- clear history flag
+- preserve fragment flag
 
 request 中の未配送データは次の handoff として保持する。
 
@@ -417,8 +419,8 @@ shared prop `errors` は常に lazy evaluation かつ `Always` にする。defau
 
 - `ClearHistory(r)` は次に render される page object で `clearHistory: true` にし、session から pull する。redirect を跨いで保持する。
 - `PreserveFragment(r)` は `preserveFragment: true`。client は redirect 前の URL fragment を destination に付ける。
-- `EncryptHistory` は middleware 全体または page 単位で `encryptHistory`。
-- `PreserveBigIntegers` は `preserveBigIntegers` と整数 encoding を切り替える。
+- `EncryptHistory` は middleware 全体または page 単位で `encryptHistory`。page/request単位の explicit falseは engine defaultの trueを上書きする。
+- `PreserveBigIntegers` は `preserveBigIntegers` と整数 encoding を切り替える。こちらも page/request単位の explicit falseが engine defaultを上書きする。
 - history encryptionは browser Web Crypto APIに依存する。HTTPSまたはlocalhostでないと利用できないため、平文HTTP本番環境では有効化を前提にしない。
 
 ## 10. BigInt
@@ -463,6 +465,8 @@ type Scroller interface { ScrollMetadata() ScrollMetadata }
 
 値は通常通り JSON encode し、items は default では `data` field に入っている前提。違う場合は `Wrapper("items")`。
 
+page-number pagination用の helperを作る場合、metadataは次で計算する。`previousPage` は `currentPage > 1` のとき `min(currentPage-1, max(lastPage,1))`、なければ null。`nextPage` は `currentPage < lastPage` のとき `currentPage+1`、なければ null。これにより lastを超えた空ページから戻るとき、中間の空ページを順に辿らず最終ページへ戻れる。cursor paginationでは previous/next cursorをそのまま使い、`currentPage` がない initial pageは `1` にする。
+
 `Live` の wire format は channel name/type と event names、任意 throttle milliseconds。type は `public`・`private`・`presence`・`encrypted-private`。channel name には transport 固有の `private-` などの prefixを付けず、client transport が付ける。server は subscription 自体を行わない。websocket/broadcast 層は別コンポーネントで、net/http だけでは実装しない。ただし page object metadata までは正確に出せること。同じ channel に同じ eventを複数回登録してはならず、listenerは channel毎にまとめる。
 
 broadcast payloadに値を同封する拡張では top-level `__inertia.props` に prop path毎の値を入れる。clientは許可された live propだけを reloadせず更新する。同じ payloadは channelの全 subscriberに届くので、per-user dataを同封してはいけない。通常はイベントだけ送り、clientに partial reloadさせる。clientの socket idは `X-Socket-Id` で来るため、event dispatcherが `toOthers` 相当を実装するならそれを使う。
@@ -495,3 +499,5 @@ broadcast payloadに値を同封する拡張では top-level `__inertia.props` �
 16. 空の 200 Inertia response が `Referer` へ redirect し、mutation methodでは 303 になる。
 17. `Purpose` だけでなく `Sec-Purpose`/`X-Moz` の prefetch でも fragment redirect変換をしない。
 18. custom status/headerが JSON page と root HTML の両方に保持される。
+19. explicit falseの encrypt history/preserve big integersが engine defaultを上書きする。
+20. page-number scroll helperで lastを超えた currentの previousPageが lastPageに clamp される。
