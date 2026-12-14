@@ -1,6 +1,6 @@
 # Inertia v3 クライアントサイド実装仕様 (framework-independent JS)
 
-2026-12-14。対象は Inertia v3 互換クライアントを、React/Vue/Svelte などの UI framework に依存しない JavaScript で実装すること。参照実装は `inertiajs/inertia` `3.x` (`1144406ab22cefe4145530aabd1154a915c8518a`, `@inertiajs/core` 3.11.0)、特に `packages/core/src`。サーバー側 wire format は `laravel/go-framework` `0.x` (`30fc230a60f7c3db7cef75092b979404a664e66a`) の `inertia` package と突き合わせる。v2 以前の仕様は使わない。
+2026-12-14。対象は Inertia v3 互換クライアントを、React/Vue/Svelte などの UI framework に依存しない JavaScript で実装すること。参照実装は `inertiajs/inertia` `3.x` (`1144406ab22cefe4145530aabd1154a915c8518a`, `@inertiajs/core` 3.11.0)、特に `packages/core/src`。サーバー側 wire format は `laravel/go-framework` `0.x` (`30fc230a60f7c3db7cef75092b979404a664e66a`) の `inertia` package と `laravel/rust-framework` `1.x` (`52348ff3c66c20aed8e082886511d9b6e456c10f`, `inertia-laravel-rust` crate 0.1.1) を突き合わせる。v2 以前の仕様は使わない。
 
 ## 1. 実装の責務と依存
 
@@ -15,7 +15,7 @@
 
 依存してよいのは browser 標準 API。HTTP には `XMLHttpRequest` を使う。`fetch` では upload progress を広く観測できないため、互換実装のデフォルトにはしない。UI component は opaque な `unknown` として扱い、描画だけを利用側 callback に任せる。
 
-ここで規定するのは core client と protocol に必要な DOM helper。React/Vue/Svelte adapter の `useForm`・`<Form>`・persistent layout などの状態管理 API は framework 依存の薄い adapter 層なので本書の必須範囲外とする。ただし、それらが最終的に必要とする form encoding・validation error propagation・visit options は本書の仕様で実現できること。
+ここで規定するのは core client と protocol に必要な DOM helper。React/Vue/Svelte adapter の `useForm`・persistent layout などの状態管理 API は framework 依存の薄い adapter 層なので本書の必須範囲外とする。ただし HTML form の送信・deferred/visibility helper など DOMだけで実現できるものは framework-independent API として規定する。
 
 ## 2. public architecture
 
@@ -82,7 +82,7 @@ on(eventName, callback)
 optimistic(callback)
 ```
 
-singleton でも instance でもよいが、1 ページ内で current page・history・prefetch cache・request stream は一貫して共有する。
+singleton でも instance でもよいが、1 ページ内で current page・history・prefetch cache・request stream は一貫して共有する。router とは別に、DOM helper として `interceptLinks`・`submitForm`・`whenVisible`・`deferredState` を公開すると adapterなしでも利用できる。
 
 ## 3. bootstrap と root HTML
 
@@ -323,6 +323,11 @@ reload({ only: props, deferredProps: true, preserveErrors: true })
 
 reload は async、same URL、`preserveScroll/State` true。2 つの group は 2 本の request。page を離れたら cancel。component resolve がまだでも、pending deferred props を current page に紐付け、render 後に発火する。popstate で戻った page に deferred prop が欠けていれば再取得する。`initialDeferredProps` は、partial response で deferred metadata が消えても back/forward 用に保持する。
 
+framework-independent な表示 helper は 2 つ用意できる。
+
+- `deferredState(page, data)`: `data` の prop pathがすべて `undefined` 以外で、どれも `page.rescuedProps` に含まれなければ ready。いずれかが rescuedなら rescue fallback、未解決なら通常 fallbackを選べるように `{ready,rescued,reloading}` を返す。`reloading` は same URL・preserveState・対象 propを含む partial reloadの start/finishを追跡する。fetch の開始自体は上記の automatic reload が行うため、この helperは requestを送らない。
+- `whenVisible(element, {data, params, buffer = 0, always = false})`: `IntersectionObserver` で要素を監視し、見えたら `router.reload` する。`rootMargin` は `"${buffer}px"`。`preserveErrors: true` を defaultにし、その他の reload optionsは `params` で上書きできるが、`data` があるときの `only` は `params.only` より優先する。最初からすべての `data` が定義済みなら loaded。`always: false` では 1 回の finish後に observerを外し、`always: true` では visibleのたびに再取得する。in-flight中は重複送信しない。callbackには `fetching` 状態を渡し、利用側が fallback/spinnerを制御できるようにする。
+
 ### once props
 
 server metadata `onceProps` は `{cacheKey: {prop, expiresAt}}`。client は current page 上に registry を保持する。
@@ -434,11 +439,25 @@ framework 非依存の click interceptor を用意する場合:
 - GET 以外は HTML linkではなく button相当として扱う。
 - hover prefetch は 75ms delay。click prefetch は mousedown/key downで送り、cache defaultは single-use。mount/hover prefetchの cache defaultは 30秒。
 
+### form helper
+
+`useForm` のような framework state は持たなくても、HTML form を次の手順で router visit に変換する `submitForm(form, options?, submitter?)` は用意する。
+
+1. submit eventを cancel し、`new FormData(form, submitter)` で入力を取る。submitter を渡せない古い browser では `new FormData(form)` に落とす。
+2. size 0 かつ name が空の File input placeholder は捨てる。
+3. keyを object化する。`.` は bracket notation に変換し、`\.` は literal dot、`user[name]` はそのまま扱う。`tags[]` は array push、連続した numeric key (`0..n`) を持つ objectは arrayに変換する。mixed numeric/string keyは objectのままにする。array記法を使わない重複 scalar keyは後の値が勝つ。
+4. method は explicit options、URL-method pair、form の `method` の順で lowercaseに解決する。GETでは dataを query stringへ mergeし、GET以外では bodyへ残す。以後の encodingは §4.2 と同じにする。
+5. submitter の `formtarget="_blank"` かつ GET の場合だけ、Inertia visitにせず `window.open(url, '_blank')` で終える。
+6. `transform(data)` optionがあれば submit直前に一度だけ適用し、visit options (`headers`, `errorBag`, `showProgress`, `invalidateCacheTags`, `component`, `optimistic`, callbacks) をそのまま routerへ渡す。
+7. validation errorは特別扱いしない。serverが redirect backして返した page propsの `errors` を通常の error propagationで画面に出す。
+
+dirty tracking・reset・default値・client-side validation/precognitionは adapter層の責務とし、core form helperには入れない。resetを提供するなら初期 `FormData` を保存し、named fieldだけ初期値へ戻すこと。
+
 ## 16. polling, infinite scroll, live props
 
 ### polling
 
-`poll(interval)` は interval 毎に `reload({poll:true,preserveErrors:true,async:true})` を実行する。default は `mode: 'overlap'`・background `'throttle'`・autoStart true。`cancel` mode では前回 request が in-flight なら cancel してから次を出す。`rest` mode では固定 interval timer ではなく、前回終了後に次の interval を schedule する。hidden tab で `throttle` の場合は 10 tick に 1 回だけ実行し、`pause` なら timer を止めて visible 復帰時に残り時間から再開する。`continue` は cadence を変えない。実装は visit lifecycle と cancel tokenを共有する。
+`poll(interval)` は interval 毎に `reload({poll:true,preserveErrors:true,async:true})` を実行し、`{start,stop,destroy}` を返す。default は `mode: 'overlap'`・background `'throttle'`・autoStart true。`cancel` mode では前回 request が in-flight なら cancel してから次を出す。`rest` mode では固定 interval timer ではなく、前回終了後に次の interval を schedule する。hidden tab で `throttle` の場合は 10 tick に 1 回だけ実行し、`pause` なら timer を止めて visible 復帰時に残り時間から再開する。`continue` は cadence を変えない。実装は visit lifecycle と cancel tokenを共有する。component unmount相当では `destroy` して registryから外す。
 
 ### infinite scroll
 
@@ -456,6 +475,15 @@ X-Inertia-Infinite-Scroll-Merge-Intent: append|prepend
 
 response の merge metadataが items arrayを append/prepend する。state `{previousPage,nextPage,lastLoadedPage,requestCount}` は `remember('inertia:infinite-scroll-data:<prop>')` に保存する。response metadata の `reset` が trueなら stateを初期化する。QUERY page では既存 queryMethodDataと page identifierが mergeされて送られる。
 
+DOM helperを実装する場合は data request だけでなく次の 4系統を組み合わせる。
+
+1. trigger: items containerの先頭/末尾 trigger要素を `IntersectionObserver` で監視する。observer rootは最も近い scrollable parent、rootMarginは `max(1,buffer)px`。`manual` modeでは observerを外し、`fetchNext`/`fetchPrevious` だけを公開する。`manualAfter` を使う場合は requestCountがその回数へ達した後に manual へ切り替える。`onlyNext`/`onlyPrevious` は対応する triggerとfetchを無効化する。
+2. page tagging: serverから追加された direct childには `data-infinite-scroll-page`、userが直接追加した要素には `data-infinite-scroll-ignore` を付ける。pageごとの child index rangeを `remember('inertia:infinite-scroll-elements:<prop>')` に保存し、back/forwardではその rangeから tagを復元する。MutationObserverで手動追加要素を監視し、server merge前にignore済みにする。
+3. URL synchronization: `preserveUrl` でない限り、viewport内で最も要素数の多い pageを 250ms debounceで計算し、page query paramを書き換える。page `1` では paramを消す。URL更新は `router.replace({preserveScroll:true,preserveState:true})` で、全 instance共通の queueに入れる。
+4. scroll preservation: prependによって見えている内容が押し下げられる方向のfetchでは、更新前に最初に見えている itemと container 相対位置を記録し、success後に差分だけ scroll位置を補正する。通常 modeでは `fetchPrevious`、reverse modeでは `fetchNext` に適用する。DOM更新反映待ちのため最大10 frameまで再計測する。
+
+in-flight中は追加fetchを送らず、次に読む page identifierが nullなら送らない。unmount/flush時は observer・remember listener・in-flight cancel・URL syncを止める。response後に triggerを2 frame後へ再評価し、まだ viewport内なら次を auto-loadできるようにする。
+
 ### live props
 
 live props の page metadata は transport 非依存。
@@ -467,7 +495,9 @@ live props の page metadata は transport 非依存。
 }
 ```
 
-clientは `LiveTransport` または `LiveChannelTransport` を注入する。page更新毎に desired subscriptionsを diff し、subscribeしてから不要 subscriptionを外す。event到着時は対応 propsをまとめ、default 1秒・prop毎 throttleで partial reload する。hidden tabでは pauseし、visible復帰と reconnectで dirty propsを refreshする。payloadの `__inertia.props` に値が同封されていれば、許可された propだけ reloadせず直接書き込む。`__inertia.socketId` が自分と同じイベントは無視する。live propsは merge propsと併用できない。
+clientは `LiveTransport` または `LiveChannelTransport` を注入する。channel typeは `public`・`private`・`presence`・`encrypted-private` を少なくとも区別し、未知 typeは transportへそのまま渡す。channel nameへの prefix付与と認可は transport側。page更新毎に desired subscriptionsを diff し、subscribeしてから不要 subscriptionを外す。event到着時は対応 propsをまとめ、default 1秒・prop毎 throttleで partial reload する。短いバーストは 32ms の collect windowで1 requestにまとめる。hidden tabでは pauseし、visible復帰と reconnectで dirty propsを refreshする。payloadの `__inertia.props` に値が同封されていれば、許可された propだけ reloadせず直接書き込む。`__inertia.socketId` が自分と同じイベントは無視する。live propsは merge propsと併用できない。
+
+event対象でも、page propsに値があるか、そのpropの reloadがin-flightなものだけを更新対象にする。optional live propを一度もloadしていない場合は eventだけで勝手にfetchしない。`inertia:live` eventがcancelされた場合はそのbroadcastを無視する。payload値の直接書込みも 32ms で batch化し、1回の `router.replace({preserveScroll:true,preserveState:true,preserveFlash:true})` にまとめる。nested propは ancestorを先に書き、object identityを保つ。payload値が来ても、そのpropの reloadが既にin-flightなら古い値で直接上書きせず、in-flight完了後の後続refresh対象に残す。channel transportがevent名をpayloadに載せない設計なら、`__inertia.event` または transport固有の `eventName` callbackで解決する。
 
 ## 17. SSR helper
 
@@ -478,7 +508,7 @@ SSR serverを実装する場合の HTTP contract:
 - `/shutdown` は processを止めてよい。
 - response `Server: Inertia.js SSR`。
 
-SSR body helperは page JSONを `/` と `<`を escapeして script tagへ入れ、`<div data-server-rendered="true" id="...">html</div>` を返す。Go server側は 5秒 timeout、非200/通信失敗/parse失敗でCSR fallbackする。
+SSR body helperは page JSONを `/` と `<`を escapeして script tagへ入れ、`<div data-server-rendered="true" id="...">html</div>` を返す。server側は 5秒 timeout、非200/通信失敗/parse失敗/JSON `null` でCSR fallbackする。Vite dev serverを使う integrationでは `/__inertia_ssr`、production SSR serverでは `/render` を endpointにしてよい。
 
 ## 18. events と error handling の詳細
 
@@ -513,3 +543,6 @@ adapter・DevTools・テストはこれらを使い、page objectを直接盗み
 15. QUERY pageのreloadが同じbodyを送る。
 16. infinite scrollがintent headerとmerge directionを正しく出す。
 17. live propsがsubscription diffとthrottled partial reloadを行う。
+18. form helperが `FormData` keyの nesting/array/file placeholderを正しく object化し、GET query mergeと `_blank` GETを区別する。
+19. `whenVisible` が初回loaded判定、buffer、in-flight抑止、always:falseのobserver解除を行う。
+20. `deferredState` が rescued propを未解決と区別し、対象partial reload中だけreloadingになる。
